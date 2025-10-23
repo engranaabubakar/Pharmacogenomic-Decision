@@ -1,0 +1,12 @@
+{
+  "gene": "CYP2C19",
+  "genotypes": {
+    "rs4244285": "G/A",
+    "rs4986893": "G/G",
+    "rs12248560": "C/T"
+  },
+  "metadata": {
+    "age": 62,
+    "sex": "M"
+  }
+}

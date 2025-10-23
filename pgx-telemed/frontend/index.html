@@ -1,0 +1,89 @@
+﻿<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PGx Telemed â€” CYP2C19</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Pharmacogenomic Decision Support â€” CYP2C19</h1>
+      <p class="subtitle">Demo (rule-based). Not for clinical use.</p>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Enter Genotypes</h2>
+        <div class="grid">
+          <label>rs4244285 (*2) <input id="rs4244285" placeholder="e.g. G/A" /></label>
+          <label>rs4986893 (*3) <input id="rs4986893" placeholder="e.g. G/G" /></label>
+          <label>rs12248560 (*17) <input id="rs12248560" placeholder="e.g. C/T" /></label>
+        </div>
+        <div class="mode-row">
+          <span class="mode-label">Mode:</span>
+          <label class="radio"><input type="radio" name="mode" value="rule" checked /> Rule-based</label>
+          <label class="radio"><input type="radio" name="mode" value="ml" /> ML</label>
+        </div>
+        <button id="run">Interpret</button>
+      </section>
+
+      <section class="card">
+        <h2>Live Vitals (Webcam)</h2>
+        <p class="subtitle">Experimental rPPG from webcam; not for clinical use.</p>
+        <div class="cam-wrap">
+          <video id="cam" playsinline autoplay muted></video>
+          <canvas id="roiOverlay"></canvas>
+          <canvas id="camCanvas" style="display:none"></canvas>
+        </div>
+        <div class="btn-row">
+          <button id="startCam">Start Camera</button>
+          <button id="stopCam" class="secondary">Stop</button>
+        </div>
+        <div id="roiHint" class="hint">Position your forehead inside the box.</div>
+        <div class="mode-row">
+          <span class="mode-label">Vitals Mode:</span>
+          <label class="radio"><input type="radio" name="vitalsMode" value="classical" checked /> Classical</label>
+          <label class="radio"><input type="radio" name="vitalsMode" value="dl" /> Deep Learning</label>
+        </div>
+        <div class="mode-row">
+          <label class="radio"><input type="checkbox" id="force241" /> Force 24×1 green-only input</label>
+          <label class="radio"><input type="checkbox" id="lockRoi" /> Lock ROI when green</label>
+          <label class="radio"><input type="checkbox" id="useWholeFace" /> Use whole face for ROI</label>
+          <label class="radio"><input type="checkbox" id="showDebug" /> Show debug panel</label>
+        </div>
+        <div class="controls">
+          <label>ROI Offset (above eyes)
+            <input type="range" id="roiOffset" min="10" max="60" value="30" />
+            <span id="roiOffsetVal">30%</span>
+          </label>
+          <label>ROI Height (% of eye span)
+            <input type="range" id="roiHeight" min="10" max="50" value="35" />
+            <span id="roiHeightVal">35%</span>
+          </label>
+        </div>
+            <div class="vitals">
+              <div><span class="label">Heart Rate</span><span id="hr">--</span> <span class="unit">bpm</span></div>
+              <div><span class="label">SpO₂</span><span id="spo2">--</span> <span class="unit">%</span></div>
+              <div><span class="label">Signal</span><span id="sigq">--</span></div>
+              <div><span class="label">DL Model</span><span id="dlstatus">not loaded</span></div>
+              <div><span class="label">TF Backend</span><span id="tfbackend">--</span></div>
+            </div>
+          </section>
+          <section class="card" id="output" style="display:none;">
+        <h2>Result</h2>
+        <pre id="json"></pre>
+        <div id="cards" class="rec-cards"></div>
+      </section>
+    </main>
+
+    <footer>Â© Demo PGx â€” CYP2C19</footer>
+    <script src="/static/app.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-backend-webgpu@4.20.0/dist/tf-backend-webgpu.min.js"></script>
+    <script src="/static/rppg.js"></script>
+  </body>
+</html>
+
+

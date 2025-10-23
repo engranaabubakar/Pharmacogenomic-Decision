@@ -1,0 +1,47 @@
+gene: CYP2C19
+snps:
+  rs4244285:   # *2
+    star: "*2"
+    alt_allele: "A"
+    effect: "LOF"
+  rs4986893:   # *3
+    star: "*3"
+    alt_allele: "A"
+    effect: "LOF"
+  rs12248560:  # *17
+    star: "*17"
+    alt_allele: "T"
+    effect: "GOF"
+
+# Simple CPIC-style phenotype guidance (demo only)
+phenotypes:
+  PM:
+    label: "Poor metabolizer"
+    description: "Two LOF alleles (*2/*2, *2/*3, *3/*3)."
+    recommendations:
+      clopidogrel: "Avoid clopidogrel; consider prasugrel or ticagrelor."
+      omeprazole:  "Consider lower exposure; monitor response."
+  IM:
+    label: "Intermediate metabolizer"
+    description: "One LOF allele (e.g., *1/*2, *1/*3) or LOF + *17."
+    recommendations:
+      clopidogrel: "Consider alternative antiplatelet therapy if ACS/PCI."
+      omeprazole:  "Standard dose; monitor if clinically indicated."
+  NM:
+    label: "Normal metabolizer"
+    description: "No LOF, no *17 (e.g., *1/*1)."
+    recommendations:
+      clopidogrel: "Use standard dosing if otherwise appropriate."
+      omeprazole:  "Use standard dosing."
+  RM:
+    label: "Rapid metabolizer"
+    description: "One *17 and no LOF (e.g., *1/*17)."
+    recommendations:
+      clopidogrel: "Standard dose; faster activation expected."
+      omeprazole:  "May require higher dose if inadequate response."
+  UM:
+    label: "Ultrarapid metabolizer"
+    description: "Two *17 and no LOF (e.g., *17/*17)."
+    recommendations:
+      clopidogrel: "Standard dose; fast activation expected."
+      omeprazole:  "Higher dose may be needed for effect."

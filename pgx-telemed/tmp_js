@@ -1,0 +1,309 @@
+// Minimal in-browser rPPG demo (HR only; experimental)
+(function () {
+  const video = document.getElementById('cam');
+  const canvas = document.getElementById('camCanvas');
+  const hrEl = document.getElementById('hr');
+  const spo2El = document.getElementById('spo2');
+  const sigqEl = document.getElementById('sigq');
+  const startBtn = document.getElementById('startCam');
+  const stopBtn = document.getElementById('stopCam');
+  const vitalsMode = () => (document.querySelector('input[name="vitalsMode"]:checked')?.value || 'classical');
+  const dlStatusEl = document.getElementById('dlstatus');
+  const tfBackendEl = document.getElementById('tfbackend');
+
+  let stream = null;
+  let rafId = null;
+  let buf = [];
+  let tbuf = [];
+  let rgbBuf = [];
+  let dlModel = null;
+  let dlInputKind = 'seq'; // 'seq' ([1,T,3]) or 'video' ([1,T,H,W,3])
+  let dlT = 128, dlH = 64, dlW = 64;
+  let faceMesh = null;
+  let faceBox = null; // {x,y,w,h} in pixels
+  let lastFaceReq = 0;
+  const roiCanvas = document.createElement('canvas');
+  const roiCtx = roiCanvas.getContext('2d', { willReadFrequently: true });
+  let frameBuf = [];
+
+  const cfg = {
+    width: 640,
+    height: 480,
+    roi: { x: 0.35, y: 0.18, w: 0.30, h: 0.15 }, // fallback ROI if no face
+    windowSec: 12,
+    minBPM: 45,
+    maxBPM: 180,
+    updateEveryMs: 1000,
+    dlWindow: 128,
+  };
+
+  function meanRGBROI(ctx, w, h) {
+    // Use face-derived ROI if available; else fallback
+    let rx, ry, rw, rh;
+    if (faceBox) {
+      // Top band of face bbox as forehead region
+      const fx = faceBox.x, fy = faceBox.y, fw = faceBox.w, fh = faceBox.h;
+      rx = Math.max(0, Math.floor(fx + 0.2 * fw));
+      rw = Math.floor(Math.max(8, 0.6 * fw));
+      ry = Math.max(0, Math.floor(fy + 0.08 * fh));
+      rh = Math.floor(Math.max(4, 0.16 * fh));
+      // Clamp to canvas
+      rw = Math.min(rw, w - rx);
+      rh = Math.min(rh, h - ry);
+    } else {
+      rx = Math.floor(cfg.roi.x * w); ry = Math.floor(cfg.roi.y * h);
+      rw = Math.floor(cfg.roi.w * w); rh = Math.floor(cfg.roi.h * h);
+    }
+    const img = ctx.getImageData(rx, ry, rw, rh);
+    const data = img.data;
+    let rsum = 0, gsum = 0, bsum = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      rsum += data[i];
+      gsum += data[i + 1];
+      bsum += data[i + 2];
+    }
+    const n = data.length / 4;
+    return { r: rsum / n, g: gsum / n, b: bsum / n };
+  }
+
+  function detrend(x, w = 30) {
+    // subtract moving average
+    const y = new Array(x.length).fill(0);
+    let sum = 0;
+    for (let i = 0; i < x.length; i++) {
+      sum += x[i];
+      if (i >= w) sum -= x[i - w];
+      const m = i >= w - 1 ? sum / w : sum / (i + 1);
+      y[i] = x[i] - m;
+    }
+    return y;
+  }
+
+  function autocorrHR(x, timestamps) {
+    if (x.length < 60) return { bpm: null, quality: 0 };
+    // Estimate fps from timestamps
+    let dt = 0;
+    for (let i = 1; i < timestamps.length; i++) dt += (timestamps[i] - timestamps[i - 1]);
+    dt /= (timestamps.length - 1);
+    const fs = 1000 / dt; // Hz
+
+    // Band of interest to lags
+    const lagMin = Math.max(1, Math.floor(fs * 60 / cfg.maxBPM));
+    const lagMax = Math.min(x.length - 2, Math.floor(fs * 60 / cfg.minBPM));
+    if (lagMax <= lagMin + 2) return { bpm: null, quality: 0 };
+
+    // Detrend and normalize
+    const xd = detrend(x, Math.round(fs));
+    const mean = xd.reduce((a, b) => a + b, 0) / xd.length;
+    const xc = xd.map(v => v - mean);
+    const var0 = xc.reduce((a, b) => a + b * b, 0);
+    if (var0 <= 1e-6) return { bpm: null, quality: 0 };
+
+    // Autocorrelation
+    let bestLag = lagMin, bestVal = -Infinity;
+    for (let k = lagMin; k <= lagMax; k++) {
+      let s = 0;
+      for (let i = 0; i < xc.length - k; i++) s += xc[i] * xc[i + k];
+      if (s > bestVal) { bestVal = s; bestLag = k; }
+    }
+    const bpm = 60 * fs / bestLag;
+    const quality = Math.max(0, Math.min(1, bestVal / var0));
+    return { bpm, quality };
+  }
+
+  let lastUpdate = 0;
+  function tick() {
+    if (!video || video.readyState < 2) {
+      rafId = requestAnimationFrame(tick);
+      return;
+    }
+    const w = video.videoWidth || cfg.width;
+    const h = video.videoHeight || cfg.height;
+    if (!canvas.width) { canvas.width = w; canvas.height = h; }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, w, h);
+    // Update face box ~3x/sec if faceMesh available
+    const now = performance.now();
+    if (faceMesh && now - lastFaceReq > 300) {
+      lastFaceReq = now;
+      // Run detector asynchronously; onResults callback updates faceBox
+      faceMesh.send({ image: video }).catch(()=>{});
+    }
+
+    const { r, g, b } = meanRGBROI(ctx, w, h);
+    buf.push(g); tbuf.push(now); rgbBuf.push([r, g, b]);
+    // For video models, also accumulate resized ROI frames
+    if (dlInputKind === 'video') {
+      // Determine same ROI rectangle used above
+      let rx, ry, rw, rh;
+      if (faceBox) {
+        const fx = faceBox.x, fy = faceBox.y, fw = faceBox.w, fh = faceBox.h;
+        rx = Math.max(0, Math.floor(fx + 0.2 * fw));
+        rw = Math.floor(Math.max(8, 0.6 * fw));
+        ry = Math.max(0, Math.floor(fy + 0.08 * fh));
+        rh = Math.floor(Math.max(4, 0.16 * fh));
+        rw = Math.min(rw, w - rx);
+        rh = Math.min(rh, h - ry);
+      } else {
+        rx = Math.floor(cfg.roi.x * w); ry = Math.floor(cfg.roi.y * h);
+        rw = Math.floor(cfg.roi.w * w); rh = Math.floor(cfg.roi.h * h);
+      }
+      if (!roiCanvas.width) { roiCanvas.width = dlW; roiCanvas.height = dlH; }
+      roiCtx.clearRect(0, 0, dlW, dlH);
+      roiCtx.drawImage(canvas, rx, ry, rw, rh, 0, 0, dlW, dlH);
+      const id = roiCtx.getImageData(0, 0, dlW, dlH).data;
+      const arr = new Float32Array(dlW * dlH * 3);
+      for (let i = 0, j = 0; i < id.length; i += 4) {
+        arr[j++] = (id[i] - 127.5) / 127.5;
+        arr[j++] = (id[i + 1] - 127.5) / 127.5;
+        arr[j++] = (id[i + 2] - 127.5) / 127.5;
+      }
+      frameBuf.push(arr);
+    }
+
+    // Keep sliding window
+    const cutoff = now - cfg.windowSec * 1000;
+    while (tbuf.length && tbuf[0] < cutoff) { tbuf.shift(); buf.shift(); rgbBuf.shift(); }
+
+    // Update HR once per second
+    if (now - lastUpdate > cfg.updateEveryMs) {
+      lastUpdate = now;
+      if (vitalsMode() === 'dl' && dlModel) {
+        let x = null;
+        if (dlInputKind === 'video') {
+          if (frameBuf.length >= dlT) {
+            const windowFrames = frameBuf.slice(-dlT);
+            x = tf.tidy(() => {
+              const frames = windowFrames.map(f => tf.tensor(f, [dlH, dlW, 3]));
+              const stack = tf.stack(frames); // [T,H,W,3]
+              frames.forEach(t => t.dispose());
+              return stack.reshape([1, dlT, dlH, dlW, 3]);
+            });
+          }
+        } else {
+          if (rgbBuf.length >= dlT) {
+            const seq = rgbBuf.slice(-dlT);
+            x = tf.tidy(() => tf.tensor(seq).sub(127.5).div(127.5).reshape([1, dlT, 3]));
+          }
+        }
+        if (x) {
+        try {
+          const y = dlModel.predict(x);
+          const vals = Array.isArray(y) ? y : [y];
+          const pred = vals[0].dataSync();
+          const predHR = Math.max(40, Math.min(180, pred[0]));
+          const predSpO2 = Math.max(70, Math.min(100, pred[1] ?? 95));
+          hrEl.textContent = Math.round(predHR);
+          spo2El.textContent = Math.round(predSpO2);
+          sigqEl.textContent = 'dl';
+          if (!Array.isArray(y)) y.dispose?.();
+        } catch (e) {
+          // Fallback to classical if inference fails
+          const { bpm, quality } = autocorrHR(buf, tbuf);
+          if (bpm) hrEl.textContent = Math.round(bpm);
+          sigqEl.textContent = (quality * 100).toFixed(0) + '%';
+          spo2El.textContent = '--';
+        } finally { x.dispose && x.dispose(); }
+        }
+      } else {
+        // Classical rPPG path
+        const { bpm, quality } = autocorrHR(buf, tbuf);
+        if (bpm) hrEl.textContent = Math.round(bpm);
+        sigqEl.textContent = (quality * 100).toFixed(0) + '%';
+        // SpO2 via RGB webcam is unreliable; keep placeholder
+        spo2El.textContent = '--';
+      }
+    }
+
+    rafId = requestAnimationFrame(tick);
+  }
+
+  async function initFaceMesh() {
+    if (!window.FaceMesh) return;
+    try {
+      faceMesh = new FaceMesh({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}` });
+      faceMesh.setOptions({ maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+      faceMesh.onResults((res) => {
+        if (!res || !res.multiFaceLandmarks || !res.multiFaceLandmarks.length) { faceBox = null; return; }
+        const lm = res.multiFaceLandmarks[0];
+        // Landmarks are normalized [0,1] relative to image
+        let minx = 1, miny = 1, maxx = 0, maxy = 0;
+        for (let i = 0; i < lm.length; i++) {
+          const p = lm[i];
+          minx = Math.min(minx, p.x); maxx = Math.max(maxx, p.x);
+          miny = Math.min(miny, p.y); maxy = Math.max(maxy, p.y);
+        }
+        // Convert to pixels based on current video size
+        const vw = video.videoWidth || cfg.width;
+        const vh = video.videoHeight || cfg.height;
+        faceBox = {
+          x: Math.max(0, Math.floor(minx * vw)),
+          y: Math.max(0, Math.floor(miny * vh)),
+          w: Math.floor((maxx - minx) * vw),
+          h: Math.floor((maxy - miny) * vh),
+        };
+      });
+    } catch (e) {
+      faceMesh = null;
+    }
+  }
+
+  async function startCamera() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: cfg.width }, height: { ideal: cfg.height } }, audio: false });
+      video.srcObject = stream;
+      buf = []; tbuf = []; rgbBuf = [];
+      // Init face mesh (optional)
+      await initFaceMesh();
+      // Try load DL model (optional)
+      if (typeof tf !== 'undefined') {
+        try {
+          // Prefer WebGPU if available, else WebGL, else default backend
+          if (tf.engine().registryFactory['webgpu']) {
+            await tf.setBackend('webgpu');
+          } else if (tf.engine().registryFactory['webgl']) {
+            await tf.setBackend('webgl');
+          }
+          await tf.ready();
+          tfBackendEl && (tfBackendEl.textContent = tf.getBackend());
+        } catch (_) {}
+        try {
+          dlModel = await tf.loadLayersModel('/static/models/vitals_model/model.json');
+          // Detect input shape and warm up
+          let inShape = null;
+          try { inShape = dlModel.inputs && dlModel.inputs[0] && dlModel.inputs[0].shape; } catch (_) {}
+          if (inShape && inShape.length === 5) {
+            dlInputKind = 'video';
+            dlT = inShape[1] || cfg.dlWindow; dlH = inShape[2] || 64; dlW = inShape[3] || 64;
+            roiCanvas.width = dlW; roiCanvas.height = dlH;
+            const x0 = tf.zeros([1, dlT, dlH, dlW, 3]); dlModel.predict(x0).dispose?.(); x0.dispose();
+          } else {
+            dlInputKind = 'seq';
+            dlT = (inShape && inShape[1]) || cfg.dlWindow;
+            const x0 = tf.zeros([1, dlT, 3]); dlModel.predict(x0).dispose?.(); x0.dispose();
+          }
+          dlStatusEl && (dlStatusEl.textContent = 'loaded');
+        } catch (e) {
+          dlModel = null; // optional; fall back silently
+          dlStatusEl && (dlStatusEl.textContent = 'not found');
+        }
+      }
+      if (!rafId) rafId = requestAnimationFrame(tick);
+    } catch (e) {
+      console.error('Camera error', e);
+      hrEl.textContent = '--'; sigqEl.textContent = 'camera blocked';
+    }
+  }
+
+  function stopCamera() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+  }
+
+  if (startBtn) startBtn.addEventListener('click', startCamera);
+  if (stopBtn) stopBtn.addEventListener('click', stopCamera);
+})();
+
